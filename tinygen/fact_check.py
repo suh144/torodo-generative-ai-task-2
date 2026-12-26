@@ -39,15 +39,51 @@ def parse_announcement(text):
       "passengers for shimulbari ghat, please board mv doyel at jetty 1. departure at 06:45."
       -> {"time": "06:45", "to": "shimulbari", "jetty": "1", "vessel": "doyel"}
     """
-    raise NotImplementedError("TODO: parse_announcement")
+    lowered = text.lower()
+
+    time_match = TIME_RE.search(lowered)
+    time_val = time_match.group(1) if time_match else None
+
+    to_val = None
+    for pattern in DEST_RES:
+        match = pattern.search(lowered)
+        if match:
+            to_val = match.group(1)
+            break
+
+    jetty_match = JETTY_RE.search(lowered)
+    jetty_val = jetty_match.group(1) if jetty_match else None
+
+    vessel_match = VESSEL_RE.search(lowered)
+    vessel_val = vessel_match.group(1) if vessel_match else None
+
+    return {
+        "time": time_val,
+        "to": to_val,
+        "jetty": jetty_val,
+        "vessel": vessel_val,
+    }
 
 
 def check_announcement(text, facts):
     """Return "valid", "impossible" or "no_claim".
 
-      * "no_claim"   - the line does not state BOTH a time and a destination
-      * "valid"      - some timetable row has the same time and destination, and
+- "no_claim"   - the line does not state BOTH a time and a destination
+- "valid"      - some timetable row has the same time and destination, and
                        also the same jetty and vessel when the line states them
-      * "impossible" - a time and destination are stated but no row matches
+- "impossible" - a time and destination are stated but no row matches
     """
-    raise NotImplementedError("TODO: check_announcement")
+    claims = parse_announcement(text)
+    if not claims["time"] or not claims["to"]:
+        return "no_claim"
+
+    for row in facts:
+        if row["depart"] != claims["time"] or row["to"] != claims["to"]:
+            continue
+        if claims["jetty"] is not None and row["jetty"] != claims["jetty"]:
+            continue
+        if claims["vessel"] is not None and row["vessel"] != claims["vessel"]:
+            continue
+        return "valid"
+
+    return "impossible"

@@ -18,61 +18,56 @@ BOS = "<s>"     # start of line (padding)
 EOS = "</s>"    # end of line
 UNK = "<unk>"   # any word not seen in training
 
+_TIME_RE = re.compile(
+    r"(?<!\S)(\d{1,2})[:.](\d{2})(?:\s*(am|pm|hrs?))?(?=(?:[^\w]|$))",
+    re.IGNORECASE,
+)
+_TAG_RE = re.compile(r"<[^>]+>")
+
 
 # ---------------------------------------------------------------- cleaning
 def normalise_time(text):
-    """Rewrite every time in lower-case text as 24-hour HH:MM.
+    """Rewrite every time in lower-case text as 24-hour HH:MM."""
+    def _replace(match):
+        hour = int(match.group(1))
+        minute = match.group(2)
+        period = (match.group(3) or "").lower()
 
-    Examples:
-        "7:40 am"   -> "07:40"
-        "7:40 pm"   -> "19:40"
-        "12:15 pm"  -> "12:15"
-        "12:10 am"  -> "00:10"
-        "7.40"      -> "07:40"
-        "07:40 hrs" -> "07:40"
-        "19:05"     -> "19:05"
-    A time is 1 or 2 digits, then ':' or '.', then exactly 2 digits.
-    Text that is not a time (for example "jetty 2.") must not change.
-    """
-    raise NotImplementedError("TODO: normalise_time")
+        if period == "am":
+            if hour == 12:
+                hour = 0
+        elif period == "pm":
+            if hour != 12:
+                hour += 12
+
+        if hour > 23:
+            return match.group(0)
+        return f"{hour:02d}:{minute}"
+
+    return _TIME_RE.sub(_replace, text)
 
 
 def normalise_line(line):
-    """Return one cleaned line.
-
-    Rules, in this order:
-      1. turn HTML entities back into characters (&amp; -> &)
-      2. replace HTML tags such as <br> or <b> with a space
-      3. lower-case everything
-      4. rewrite times with normalise_time()
-      5. collapse runs of spaces and tabs into one space; strip both ends
-    """
+    """Return one cleaned line."""
     line = html.unescape(line)
-    # TODO: rule 2 (HTML tags)
+    line = _TAG_RE.sub(" ", line)
     line = line.lower()
-    # TODO: rule 4 (times)
+    line = normalise_time(line)
     line = " ".join(line.split())
     return line
 
 
 def clean_corpus(raw_lines):
-    """Turn raw corpus lines into training lines.
-
-    Rules, in this order:
-      1. normalise every line with normalise_line()
-      2. drop empty lines
-      3. drop lines that do not end with '.', '!' or '?' (they were cut off)
-      4. drop exact duplicates, keeping the first one
-    """
+    """Turn raw corpus lines into training lines."""
     seen = set()
     out = []
     for raw in raw_lines:
-        if raw in seen:
-            continue
-        seen.add(raw)
         line = normalise_line(raw)
         if not line or line[-1] not in ".!?":
             continue
+        if line in seen:
+            continue
+        seen.add(line)
         out.append(line)
     return out
 
@@ -82,13 +77,8 @@ TOKEN_RE = re.compile(r"\d{2}:\d{2}|[a-z0-9']+(?:-[a-z0-9']+)*|[^\sa-z0-9]")
 
 
 def tokenize(line):
-    """Split a normalised line into tokens.
-
-    Times such as 07:40 stay one token. Words keep inner hyphens and
-    apostrophes (two-wheelers, adult's). Every other symbol (. , ! ? &) is
-    its own token. Use TOKEN_RE.
-    """
-    return line.split()
+    """Split a normalised line into tokens."""
+    return TOKEN_RE.findall(line)
 
 
 def detokenize(tokens):
@@ -134,7 +124,10 @@ class NGramModel:
     def prob(self, history, word):
         ctx = self._context(history)
         w = word if word in self.vocab_set else UNK
-        return (self.counts[ctx][w] + self.k) / (self.context_totals[ctx] + self.k)
+        vocab_size = len(self.vocab)
+        return (self.counts[ctx][w] + self.k) / (
+            self.context_totals[ctx] + self.k * vocab_size
+        )
 
     def next_distribution(self, history):
         """Probability of every vocabulary token as the next token."""
@@ -146,7 +139,7 @@ class NGramModel:
         for line in lines:
             history = []
             for w in tokenize(line) + [EOS]:
-                total += math.log10(self.prob(history, w))
+                total += math.log(self.prob(history, w))
                 history.append(w)
                 n_tokens += 1
         return math.exp(-total / n_tokens)
@@ -155,48 +148,42 @@ class NGramModel:
 # ------------------------------------------------------------ decoding
 def _renormalise(dist):
     total = sum(dist.values())
+    if total == 0:
+        return {}
     return {w: p / total for w, p in dist.items()}
 
 
 def apply_temperature(dist, temperature):
-    """Sharpen (temperature < 1) or flatten (temperature > 1) a distribution.
-
-    New weight of each token = p ** (1 / temperature), then renormalise.
-    """
+    """Sharpen (temperature < 1) or flatten (temperature > 1) a distribution."""
     if temperature <= 0:
         raise ValueError("temperature must be greater than 0; use greedy decoding for 0")
-    return _renormalise({w: p / temperature for w, p in dist.items()})
+    inv_temp = 1.0 / temperature
+    return _renormalise({w: p ** inv_temp for w, p in dist.items()})
 
 
 def top_k_filter(dist, k):
     """Keep only the k most likely tokens (ties: alphabetical order), renormalised."""
-    raise NotImplementedError("TODO: top_k_filter")
+    if k <= 0:
+        return {}
+    ranked = sorted(dist.items(), key=lambda kv: (-kv[1], kv[0]))[:k]
+    return _renormalise(dict(ranked))
 
 
 def top_p_filter(dist, p):
-    """Keep the smallest set of most likely tokens whose total probability is at least p.
-
-    Sort by probability (high to low, ties alphabetical), keep adding tokens
-    until the running total reaches p (the token that reaches p is kept), then
-    renormalise.
-    """
+    """Keep the smallest set of most likely tokens whose total probability is at least p."""
+    if p <= 0:
+        return {}
     kept, cum = {}, 0.0
     for w, prob in sorted(dist.items(), key=lambda kv: (-kv[1], kv[0])):
-        if cum + prob >= p:
-            break
         kept[w] = prob
         cum += prob
+        if cum >= p:
+            break
     return _renormalise(kept)
 
 
 def generate(model, rng, strategy="sample", temperature=1.0, top_k=None, top_p=None, max_len=40):
-    """Generate one announcement.
-
-    strategy "greedy": always take the most likely next token (ties alphabetical).
-    strategy "sample": draw the next token at random after applying temperature,
-    then top_k, then top_p (each only if set). rng is a random.Random object, so
-    the same seed always gives the same text. UNK is never generated.
-    """
+    """Generate one announcement."""
     history = []
     for _ in range(max_len):
         dist = model.next_distribution(history)
